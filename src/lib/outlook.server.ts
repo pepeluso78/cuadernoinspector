@@ -1,8 +1,7 @@
-// Llamadas al calendario de Outlook a través de la pasarela de conexiones.
-// Solo de servidor: las credenciales se leen dentro de cada función.
+// Llamadas directas a Microsoft Graph API para el calendario de Outlook / Hotmail.
 import type { EventoOutlook } from "./outlook-mapping";
 
-const PASARELA = "https://connector-gateway.lovable.dev/microsoft_outlook";
+const GRAPH_BASE = "https://graph.microsoft.com/v1.0";
 
 type Opciones = {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
@@ -10,21 +9,55 @@ type Opciones = {
   body?: unknown;
 };
 
+async function obtenerAccessTokenOutlook(): Promise<string> {
+  const clientId = process.env["OUTLOOK_CLIENT_ID"];
+  const clientSecret = process.env["OUTLOOK_CLIENT_SECRET"];
+  const refreshToken = process.env["OUTLOOK_REFRESH_TOKEN"];
+
+  if (!clientId || !clientSecret || !refreshToken) {
+    throw new Error(
+      "Faltan las credenciales de Outlook (OUTLOOK_CLIENT_ID, OUTLOOK_CLIENT_SECRET, OUTLOOK_REFRESH_TOKEN) en Docker"
+    );
+  }
+
+  const res = await fetch("https://login.microsoftonline.com/common/oauth2/v2.0/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: refreshToken,
+      grant_type: "refresh_token",
+      scope: "offline_access Calendars.ReadWrite",
+    }),
+  });
+
+  if (!res.ok) {
+    const detalle = (await res.text()).slice(0, 300);
+    throw new Error(`Error autenticando con Microsoft OAuth (${res.status}): ${detalle}`);
+  }
+
+  const data = (await res.json()) as { access_token: string };
+  return data.access_token;
+}
+
 async function graph<T>(ruta: string, op: Opciones = {}): Promise<T> {
-  const api = process.env["LOVABLE_API_KEY"];
-  const conexion = process.env["MICROSOFT_OUTLOOK_API_KEY"];
-  if (!api || !conexion) throw new Error("La conexión con Outlook no está disponible en este entorno");
-  const url = new URL(PASARELA + ruta);
-  for (const [clave, valor] of Object.entries(op.query ?? {})) url.searchParams.set(clave, String(valor));
+  const token = await obtenerAccessTokenOutlook();
+  const url = new URL(GRAPH_BASE + ruta);
+  for (const [clave, valor] of Object.entries(op.query ?? {})) {
+    url.searchParams.set(clave, String(valor));
+  }
+
   const respuesta = await fetch(url, {
     method: op.method ?? "GET",
     headers: {
-      Authorization: `Bearer ${api}`,
-      "X-Connection-Api-Key": conexion,
+      Authorization: `Bearer ${token}`,
+      Prefer: 'outlook.timezone="Europe/Madrid"',
       ...(op.body ? { "Content-Type": "application/json" } : {}),
     },
     body: op.body ? JSON.stringify(op.body) : null,
   });
+
   if (!respuesta.ok) {
     const detalle = (await respuesta.text()).slice(0, 300);
     throw new Error(`Outlook ha respondido ${respuesta.status}: ${detalle}`);
