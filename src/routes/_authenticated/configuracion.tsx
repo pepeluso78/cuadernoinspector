@@ -2,9 +2,10 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useSuspenseQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { Save, KeyRound, Mail } from "lucide-react";
+import { Save, KeyRound, Mail, Calendar, Link2, Unlink } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { CARGOS, PROVINCIAS, TEMAS, configuracionQuery, configuracionSchema, servicioProvincial, type Configuracion } from "@/lib/configuracion";
+import { completarConexionOutlookFn, desconectarOutlookFn, estadoOutlookFn, iniciarConexionOutlookFn } from "@/lib/outlook.functions";
 import { PageHeader } from "@/components/app-shell";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -16,6 +17,7 @@ export const Route = createFileRoute("/_authenticated/configuracion")({
  loader: ({ context }) => context.queryClient.ensureQueryData(configuracionQuery),
  component: ConfiguracionPage,
 });
+
 function ConfiguracionPage() {
  const { data } = useSuspenseQuery(configuracionQuery);
  const qc = useQueryClient();
@@ -25,7 +27,58 @@ function ConfiguracionPage() {
  const [currentPassword, setCurrentPassword] = useState("");
  const [password, setPassword] = useState("");
  const [confirm, setConfirm] = useState("");
- useEffect(() => { supabase.auth.getUser().then(({ data: auth }) => { setEmail(auth.user?.email ?? ""); if (auth.user) setF((prev) => ({ ...prev, user_id: auth.user!.id })); }); }, []);
+ const [outlookEmail, setOutlookEmail] = useState("");
+ const [outlookBusy, setOutlookBusy] = useState(false);
+
+ useEffect(() => {
+  supabase.auth.getUser().then(({ data: auth }) => {
+   setEmail(auth.user?.email ?? "");
+   if (auth.user) setF((prev) => ({ ...prev, user_id: auth.user!.id }));
+  });
+
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get("code");
+  if (code) {
+   window.history.replaceState({}, "", window.location.pathname);
+   setOutlookBusy(true);
+   completarConexionOutlookFn({ data: { code, origin: window.location.origin } })
+    .then((res) => {
+     setOutlookEmail(res.email);
+     toast.success(`Cuenta de Outlook conectada (${res.email})`);
+    })
+    .catch((err) => toast.error(err instanceof Error ? err.message : "Error conectando Outlook"))
+    .finally(() => setOutlookBusy(false));
+  } else {
+   estadoOutlookFn()
+    .then((res) => setOutlookEmail(res.email))
+    .catch(() => {});
+  }
+ }, []);
+
+ async function conectarOutlook() {
+  setOutlookBusy(true);
+  try {
+   const { url } = await iniciarConexionOutlookFn({ data: { origin: window.location.origin } });
+   window.location.href = url;
+  } catch (err) {
+   setOutlookBusy(false);
+   toast.error(err instanceof Error ? err.message : "No se pudo iniciar la conexión con Outlook");
+  }
+ }
+
+ async function desconectarOutlook() {
+  setOutlookBusy(true);
+  try {
+   await desconectarOutlookFn();
+   setOutlookEmail("");
+   toast.success("Cuenta de Outlook desconectada");
+  } catch (err) {
+   toast.error(err instanceof Error ? err.message : "Error al desconectar Outlook");
+  } finally {
+   setOutlookBusy(false);
+  }
+ }
+
  async function guardar(e: React.FormEvent) {
   e.preventDefault(); const parsed = configuracionSchema.safeParse(f);
   if (!parsed.success) { toast.error("Revisa los datos personales y el correo de referencia"); return; }
@@ -36,6 +89,7 @@ function ConfiguracionPage() {
   qc.setQueryData(configuracionQuery.queryKey, parsed.data);
   await qc.invalidateQueries({ queryKey: ["configuracion"] }); toast.success("Configuración guardada");
  }
+
  async function cambiarEmail(e: React.FormEvent) {
   e.preventDefault(); setBusy(true);
   const { error } = await supabase.auth.updateUser({ email: email.trim() }, { emailRedirectTo: window.location.origin });
@@ -43,6 +97,7 @@ function ConfiguracionPage() {
   if (error) { toast.error(error.message); return; }
   toast.success("Solicitud enviada: revisa el correo para confirmar el cambio de usuario");
  }
+
  async function cambiarPassword(e: React.FormEvent) {
   e.preventDefault();
   if (password !== confirm) { toast.error("Las contraseñas no coinciden"); return; }
@@ -52,6 +107,7 @@ function ConfiguracionPage() {
   if (error) { toast.error(error.message); return; }
   setPassword(""); setConfirm(""); setCurrentPassword(""); toast.success("Contraseña actualizada");
  }
+
  return <div className="max-w-4xl">
   <PageHeader eyebrow="Preferencias" title="Configuración" />
   <form onSubmit={guardar} className="space-y-8">
@@ -65,6 +121,32 @@ function ConfiguracionPage() {
    <section className="space-y-4"><h2 className="font-serif text-xl font-semibold text-primary">Apariencia</h2><div className="space-y-1.5"><Label htmlFor="tema">Tema</Label><Select value={f.tema} onValueChange={(tema: Configuracion['tema']) => setF({ ...f,tema })}><SelectTrigger id="tema"><SelectValue /></SelectTrigger><SelectContent>{TEMAS.map((t) => <SelectItem key={t} value={t}>{({ institucional: 'Institucional', claro: 'Claro', oscuro: 'Oscuro', verde: 'Verde' })[t]}</SelectItem>)}</SelectContent></Select></div></section>
    <Button disabled={busy} type="submit"><Save className="h-4 w-4" />Guardar configuración</Button>
   </form>
+
+  <section className="mt-10 space-y-4 border-t pt-6">
+   <h2 className="font-serif text-xl font-semibold text-primary">Calendario de Outlook</h2>
+   <p className="text-sm text-muted-foreground">
+    Vincula tu cuenta de Microsoft (Hotmail, Outlook o Microsoft 365) para sincronizar tus eventos en dos direcciones desde la Agenda.
+   </p>
+   {outlookEmail ? (
+    <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border bg-muted/40 p-4">
+     <div className="flex items-center gap-3">
+      <Calendar className="h-5 w-5 text-primary" />
+      <div>
+       <p className="text-sm font-medium">Cuenta conectada</p>
+       <p className="text-sm text-muted-foreground">{outlookEmail}</p>
+      </div>
+     </div>
+     <Button type="button" variant="outline" disabled={outlookBusy} onClick={desconectarOutlook}>
+      <Unlink className="h-4 w-4" />Desconectar cuenta
+     </Button>
+    </div>
+   ) : (
+    <Button type="button" variant="outline" disabled={outlookBusy} onClick={conectarOutlook}>
+     <Link2 className="h-4 w-4" />{outlookBusy ? "Conectando con Microsoft..." : "Conectar cuenta de Outlook"}
+    </Button>
+   )}
+  </section>
+
   <section className="mt-10 space-y-6 border-t pt-6"><h2 className="font-serif text-xl font-semibold text-primary">Acceso a la aplicación</h2>
    <form onSubmit={cambiarEmail} className="space-y-3"><Label htmlFor="email-usuario">Usuario (correo de acceso)</Label><Input id="email-usuario" required type="email" value={email} onChange={(e) => setEmail(e.target.value)} /><Button type="submit" variant="outline" disabled={busy}><Mail className="h-4 w-4" />Cambiar usuario</Button></form>
    <form onSubmit={cambiarPassword} className="space-y-3">{([['actual','Contraseña actual',currentPassword,setCurrentPassword],['nueva','Nueva contraseña',password,setPassword],['repetir','Repetir nueva contraseña',confirm,setConfirm]] as const).map(([id,label,value,setter]) => <div className="space-y-1.5" key={id}><Label htmlFor={id}>{label}</Label><Input id={id} required type="password" autoComplete={id === 'actual' ? 'current-password' : 'new-password'} value={value} onChange={(e) => setter(e.target.value)} /></div>)}<Button type="submit" variant="outline" disabled={busy}><KeyRound className="h-4 w-4" />Cambiar contraseña</Button></form>
