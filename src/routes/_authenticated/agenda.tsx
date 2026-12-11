@@ -22,7 +22,7 @@ import { TIPOS_EVENTO, TIPO_OUTLOOK } from "@/lib/constants";
 import { OTRO_CENTRO, SIN_CENTRO, centroTextoGuardado } from "@/lib/centro-evento";
 import { FESTIVOS, toISODate } from "@/lib/plazos";
 import { cn } from "@/lib/utils";
-import { esDiaGuardia, esTrabajoDistancia } from "@/lib/trabajo-distancia";
+import { esDiaGuardia, esTrabajoDistancia, esTrabajoDistanciaDesactivado } from "@/lib/trabajo-distancia";
 import { useConfiguracion, nombreInspector } from "@/lib/configuracion";
 import { useServerFn } from "@tanstack/react-start";
 import { entradasAgenda, periodoAgenda, type VistaAgenda } from "@/lib/agenda-export";
@@ -62,26 +62,68 @@ function AgendaPage() {
   const [correoUsuario, setCorreoUsuario] = useState<string | null>(null);
   useEffect(() => { supabase.auth.getUser().then(({ data }) => setCorreoUsuario(data.user?.email ?? null)); }, []);
   const outlookDisponible = puedeUsarOutlookCompartido(correoUsuario);
-  const { data: semanal } = useQuery({ queryKey: ["trabajo_distancia"], staleTime: 30 * 60_000, queryFn: async () => {
-    const { data, error } = await supabase.from("trabajo_distancia").select("dia_semana,dia_guardia").maybeSingle();
-    if (error) throw error;
-    const { data: cs, error: e2 } = await supabase.from("guardia_semanas").select("semana,fecha");
-    if (e2) throw e2;
-    return { distancia: data?.dia_semana ?? null, guardia: data?.dia_guardia ?? null, cambios: Object.fromEntries((cs ?? []).map((c) => [c.semana, c.fecha])) as Record<string, string | null> };
-  } });
+
+  const { data: semanal } = useQuery({
+    queryKey: ["trabajo_distancia"],
+    staleTime: 30 * 60_000,
+    queryFn: async () => {
+      const { data, error } = await supabase.from("trabajo_distancia").select("dia_semana,dia_guardia,dias_excluidos").maybeSingle();
+      if (error) throw error;
+      const { data: cs, error: e2 } = await supabase.from("guardia_semanas").select("semana,fecha");
+      if (e2) throw e2;
+      const fila = data as { dia_semana?: number | null; dia_guardia?: number | null; dias_excluidos?: string[] | null } | null;
+      return {
+        distancia: fila?.dia_semana ?? null,
+        guardia: fila?.dia_guardia ?? null,
+        excluidos: fila?.dias_excluidos ?? [],
+        cambios: Object.fromEntries((cs ?? []).map((c) => [c.semana, c.fecha])) as Record<string, string | null>,
+      };
+    },
+  });
+
   const diaDistancia = semanal?.distancia ?? null;
   const diaGuardia = semanal?.guardia ?? null;
+  const diasExcluidos = semanal?.excluidos ?? [];
   const cambiosGuardia = semanal?.cambios ?? {};
   const [semanaGuardia, setSemanaGuardia] = useState<Date | null>(null);
+
   async function cambiarDiaSemanal(campo: "dia_semana" | "dia_guardia", v: string) {
     const dia = v === "ninguno" ? null : Number(v);
     const { data: u } = await supabase.auth.getUser();
     if (!u.user) return;
-    const { error } = await supabase.from("trabajo_distancia").upsert({ user_id: u.user.id, ...(campo === "dia_guardia" ? { dia_guardia: dia } : { dia_semana: dia }), updated_at: new Date().toISOString() });
+    const { error } = await supabase.from("trabajo_distancia").upsert({
+      user_id: u.user.id,
+      ...(campo === "dia_guardia" ? { dia_guardia: dia } : { dia_semana: dia }),
+      updated_at: new Date().toISOString(),
+    });
     if (error) { toast.error(error.message); return; }
     qc.invalidateQueries({ queryKey: ["trabajo_distancia"] });
     toast.success(campo === "dia_guardia" ? (dia ? "Día de guardia guardado" : "Guardia semanal desactivada") : (dia ? "Día de Trabajo a Distancia guardado" : "Trabajo a Distancia desactivado"));
   }
+
+  async function alternarTrabajoDistanciaDia(d: Date) {
+    const iso = toISODate(d);
+    const { data: u } = await supabase.auth.getUser();
+    if (!u.user) return;
+    const yaDesactivado = diasExcluidos.includes(iso);
+    const nuevosExcluidos = yaDesactivado
+      ? diasExcluidos.filter((f) => f !== iso)
+      : [...diasExcluidos, iso];
+
+    const { error } = await supabase.from("trabajo_distancia").upsert({
+      user_id: u.user.id,
+      dias_excluidos: nuevosExcluidos,
+      updated_at: new Date().toISOString(),
+    } as never);
+    if (error) { toast.error(error.message); return; }
+    qc.invalidateQueries({ queryKey: ["trabajo_distancia"] });
+    toast.success(
+      yaDesactivado
+        ? `Trabajo a Distancia reactivado el ${format(d, "d 'de' MMMM", { locale: es })}`
+        : `Trabajo a Distancia desactivado el ${format(d, "d 'de' MMMM", { locale: es })}`,
+    );
+  }
+
   async function cambiarGuardiaSemana(lunes: Date, valor: string | null | "habitual") {
     const semana = toISODate(lunes);
     const { error } = valor === "habitual"
@@ -100,6 +142,7 @@ function AgendaPage() {
   const mover = (n: number) => setRef(vista === "semana" ? addWeeks(ref, n) : addMonths(ref, n));
   const pendientes = entradasAgenda(eventos, [], centros, "agenda", ref);
   const datosListos = [eventosEstado, centrosEstado, guardiasEstado].every((q) => q.isSuccess && !q.isFetching);
+
   async function sincronizarConOutlook() {
     setSincronizando(true);
     try {
@@ -118,6 +161,7 @@ function AgendaPage() {
       setSincronizando(false);
     }
   }
+
   async function imprimir() {
     setImprimiendo(true);
     try {
@@ -210,7 +254,26 @@ function AgendaPage() {
                 onDoubleClick={() => setEdit({ tipo_evento: "Visita a Centro", fecha_inicio: format(d, "yyyy-MM-dd'T'09:00"), titulo: "" })}>
                 <p className={cn("mb-1 font-mono text-xs", festivo && "font-semibold text-crimson", isSameDay(d, new Date()) && "inline-block rounded bg-crimson px-1.5 text-crimson-foreground")}>{format(d, "d")}</p>
                 {festivo && <p className="mb-1 truncate text-[10px] font-medium text-crimson" title={festivo}>{festivo}</p>}
-                {esTrabajoDistancia(d, diaDistancia) && <p className="mb-1 truncate rounded bg-ok-soft px-1.5 py-0.5 text-[10px] font-semibold text-ok ring-1 ring-ok/40">Trabajo a Distancia</p>}
+                {esTrabajoDistancia(d, diaDistancia, diasExcluidos) && (
+                  <button
+                    type="button"
+                    onClick={() => alternarTrabajoDistanciaDia(d)}
+                    title="Pulsa para desactivar el Trabajo a Distancia solo este día"
+                    className="mb-1 block w-full truncate rounded bg-ok-soft px-1.5 py-0.5 text-left text-[10px] font-semibold text-ok ring-1 ring-ok/40 hover:opacity-80"
+                  >
+                    Trabajo a Distancia
+                  </button>
+                )}
+                {esTrabajoDistanciaDesactivado(d, diaDistancia, diasExcluidos) && (
+                  <button
+                    type="button"
+                    onClick={() => alternarTrabajoDistanciaDia(d)}
+                    title="Trabajo a Distancia desactivado este día. Pulsa para volver a activarlo"
+                    className="mb-1 block w-full truncate rounded px-1.5 py-0.5 text-left text-[10px] text-muted-foreground line-through ring-1 ring-border hover:bg-muted/50"
+                  >
+                    Sin Trabajo a Distancia
+                  </button>
+                )}
                 {esDiaGuardia(d, diaGuardia, cambiosGuardia) && (
                   <button type="button" onClick={() => setSemanaGuardia(startOfWeek(d, { weekStartsOn: 1 }))} title="Cambiar o quitar la guardia de esta semana"
                     className="mb-1 block w-full truncate rounded bg-crimson px-1.5 py-0.5 text-left text-[10px] font-semibold text-crimson-foreground">Día de guardia</button>
