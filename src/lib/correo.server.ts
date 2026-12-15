@@ -6,8 +6,105 @@ import type { Database } from "@/integrations/supabase/types";
 import { asuntoValido, busquedaCorreo, CORREO_INICIAL } from "@/lib/correo-filtro";
 
 const GATEWAY = "https://gmail.googleapis.com/gmail/v1";
+const GMAIL_SCOPES = "https://www.googleapis.com/auth/gmail.readonly";
 
 type Part = CorreoParte;
+
+function credencialClienteGoogle() {
+  const cid = process.env["GMAIL_CLIENT_ID"];
+  const csec = process.env["GMAIL_CLIENT_SECRET"];
+  if (!cid || !csec) {
+    throw new Error("Faltan GMAIL_CLIENT_ID o GMAIL_CLIENT_SECRET en las variables de entorno del servidor.");
+  }
+  return { cid, csec };
+}
+
+export function generarUrlAutorizacionGmail(origin: string): string {
+  const { cid } = credencialClienteGoogle();
+  const redirectUri = `${origin.replace(/\/$/, "")}/configuracion`;
+  const params = new URLSearchParams({
+    client_id: cid,
+    redirect_uri: redirectUri,
+    response_type: "code",
+    scope: GMAIL_SCOPES,
+    access_type: "offline",
+    prompt: "consent",
+    state: "gmail",
+  });
+  return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+}
+
+export async function canjearCodigoGmail(
+  userId: string,
+  code: string,
+  origin: string,
+): Promise<{ email: string }> {
+  const { cid, csec } = credencialClienteGoogle();
+  const redirectUri = `${origin.replace(/\/$/, "")}/configuracion`;
+
+  const r = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: cid,
+      client_secret: csec,
+      code,
+      grant_type: "authorization_code",
+      redirect_uri: redirectUri,
+    }),
+  });
+
+  if (!r.ok) {
+    const b = await r.text();
+    throw new Error(`Google rechazó la autorización: ${b}`);
+  }
+
+  const tokens = (await r.json()) as { access_token: string; refresh_token?: string };
+  if (!tokens.refresh_token) {
+    throw new Error("Google no devolvió un token permanente. Revoca el acceso en tu cuenta de Google e inténtalo de nuevo.");
+  }
+
+  const perfil = (await gmail("/users/me/profile", tokens.access_token)) as { emailAddress?: string };
+  const email = (perfil.emailAddress ?? "").trim().toLowerCase();
+  if (!email) {
+    throw new Error("No se pudo obtener la dirección de correo de la cuenta de Google.");
+  }
+
+  const { supabaseAdmin: db } = await import("@/integrations/supabase/client.server");
+  const { error } = await db
+    .from("configuracion_aplicacion")
+    .upsert(
+      {
+        user_id: userId,
+        gmail_email: email,
+        gmail_refresh_token: tokens.refresh_token,
+      } as never,
+      { onConflict: "user_id" },
+    );
+
+  if (error) throw new Error(`No se pudo guardar la conexión de Gmail: ${error.message}`);
+  return { email };
+}
+
+export async function desconectarCuentaGmail(userId: string): Promise<void> {
+  const { supabaseAdmin: db } = await import("@/integrations/supabase/client.server");
+  const { error } = await db
+    .from("configuracion_aplicacion")
+    .update({ gmail_email: null, gmail_refresh_token: null } as never)
+    .eq("user_id", userId);
+  if (error) throw new Error(error.message);
+}
+
+export async function obtenerEstadoGmail(userId: string): Promise<{ email: string }> {
+  const { supabaseAdmin: db } = await import("@/integrations/supabase/client.server");
+  const { data } = await db
+    .from("configuracion_aplicacion")
+    .select("gmail_email")
+    .eq("user_id", userId)
+    .maybeSingle();
+  const fila = data as { gmail_email?: string | null } | null;
+  return { email: fila?.gmail_email ?? "" };
+}
 
 function decode(b64: string): string {
   if (!b64) return "";
@@ -24,7 +121,6 @@ function decode(b64: string): string {
   }
 }
 
-/** Recorre recursivamente todas las partes MIME del correo (incluyendo mensajes anidados) */
 function extraerTextos(p: Part | undefined, acum: { plains: string[]; htmls: string[] }) {
   if (!p) return;
   const mime = (p.mimeType ?? "").toLowerCase();
@@ -74,7 +170,6 @@ function obtenerCuerpoCompleto(payload: Part, snippet?: string): string {
   const textoPlano = acum.plains.join("\n\n").trim();
   const textoHtml = acum.htmls.map(sinHtml).join("\n\n").trim();
 
-  // Elegimos el que tenga más contenido real (muchos correos corporativos traen text/plain vacío y todo en text/html)
   if (textoPlano.length >= 20 && textoPlano.length >= textoHtml.length * 0.5) {
     return textoPlano;
   }
@@ -87,12 +182,11 @@ function obtenerCuerpoCompleto(payload: Part, snippet?: string): string {
   return (snippet ?? "").trim();
 }
 
-async function obtenerAccessToken(): Promise<string> {
-  const cid = process.env["GMAIL_CLIENT_ID"];
-  const csec = process.env["GMAIL_CLIENT_SECRET"];
-  const rtok = process.env["GMAIL_REFRESH_TOKEN"];
-  if (!cid || !csec || !rtok) {
-    throw new Error("Falta la conexión con Gmail: faltan credenciales GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET o GMAIL_REFRESH_TOKEN en Docker");
+async function obtenerAccessTokenUsuario(refreshTokenUsuario?: string | null): Promise<string> {
+  const { cid, csec } = credencialClienteGoogle();
+  const rtok = refreshTokenUsuario || process.env["GMAIL_REFRESH_TOKEN"];
+  if (!rtok) {
+    throw new Error("No tienes ninguna cuenta de Gmail vinculada. Conéctala primero desde Configuración.");
   }
 
   const r = await fetch("https://oauth2.googleapis.com/token", {
@@ -107,16 +201,15 @@ async function obtenerAccessToken(): Promise<string> {
   });
   if (!r.ok) {
     const b = await r.text();
-    throw new Error(`Error autenticando con Gmail OAuth: ${b}`);
+    throw new Error(`La conexión con Gmail ha caducado o no es válida. Reconecta tu cuenta en Configuración. (${b})`);
   }
   const data = (await r.json()) as { access_token: string };
   return data.access_token;
 }
 
-async function gmail(path: string, token?: string) {
-  const accessToken = token ?? (await obtenerAccessToken());
+async function gmail(path: string, token: string) {
   const r = await fetch(`${GATEWAY}${path}`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
+    headers: { Authorization: `Bearer ${token}` },
   });
   if (!r.ok) {
     const b = await r.text();
@@ -126,49 +219,62 @@ async function gmail(path: string, token?: string) {
   return r.json();
 }
 
-/** Garantiza que el bucket DOCUMENTOS_BUCKET exista en Supabase antes de subir adjuntos */
 async function asegurarBucket(db: SupabaseClient<Database>) {
   try {
     const { data: buckets } = await db.storage.listBuckets();
     const existe = (buckets ?? []).some((b) => b.id === DOCUMENTOS_BUCKET || b.name === DOCUMENTOS_BUCKET);
     if (!existe) {
       await db.storage.createBucket(DOCUMENTOS_BUCKET, { public: true });
-      console.log(`Bucket '${DOCUMENTOS_BUCKET}' creado automáticamente.`);
     }
-  } catch (e) {
-    // Si falla listBuckets, intentamos crearlo directamente ignorando si ya existe
+  } catch {
     await db.storage.createBucket(DOCUMENTOS_BUCKET, { public: true }).catch(() => {});
   }
 }
 
-/** Lee los correos reenviados de los últimos 30 días y crea o repara los trámites y sus adjuntos. */
-export async function importarCorreos(_cliente?: SupabaseClient<Database>) {
+/** Lee los correos reenviados de los últimos 30 días del usuario conectado y crea o repara sus trámites y adjuntos. */
+export async function importarCorreos(_cliente?: SupabaseClient<Database>, userId?: string) {
   const { supabaseAdmin: db } = await import("@/integrations/supabase/client.server");
 
-  // 1. Asegurar que el bucket exacto definido en DOCUMENTOS_BUCKET existe en Supabase
   await asegurarBucket(db);
 
-  const { data: config, error: configError } = await db
+  let consultaConfig = db
     .from("configuracion_aplicacion")
-    .select("correo_referencia,user_id")
-    .neq("correo_referencia", "")
-    .order("id")
-    .limit(1)
-    .maybeSingle();
-  if (configError) throw configError;
-  const remitenteConfigurado = config?.correo_referencia || CORREO_INICIAL;
+    .select("correo_referencia,user_id,gmail_refresh_token");
 
-  const accessToken = await obtenerAccessToken();
+  if (userId) {
+    consultaConfig = consultaConfig.eq("user_id", userId);
+  } else {
+    consultaConfig = consultaConfig.neq("correo_referencia", "").order("id").limit(1);
+  }
+
+  const { data: configRaw, error: configError } = await consultaConfig.maybeSingle();
+  if (configError) throw configError;
+
+  const config = configRaw as {
+    correo_referencia?: string | null;
+    user_id?: string | null;
+    gmail_refresh_token?: string | null;
+  } | null;
+
+  const remitenteConfigurado = config?.correo_referencia || CORREO_INICIAL;
+  const uidEfectivo = userId ?? config?.user_id ?? undefined;
+
+  const accessToken = await obtenerAccessTokenUsuario(config?.gmail_refresh_token);
   const perfil = (await gmail(`/users/me/profile`, accessToken)) as { emailAddress?: string };
   const q = encodeURIComponent(busquedaCorreo(remitenteConfigurado, perfil.emailAddress));
   const list = (await gmail(`/users/me/messages?maxResults=50&q=${q}`, accessToken)) as { messages?: { id: string }[] };
   const ids = (list.messages ?? []).map((m) => m.id);
   if (!ids.length) return { creados: 0, adjuntos: 0, errores: [] as string[] };
 
-  const { data: ya, error: lecturaError } = await db
+  let consultaTramites = db
     .from("tramites")
     .select("id,correo_id,descripcion_entrada")
     .in("correo_id", ids);
+  if (uidEfectivo) {
+    consultaTramites = consultaTramites.eq("user_id", uidEfectivo);
+  }
+
+  const { data: ya, error: lecturaError } = await consultaTramites;
   if (lecturaError) throw lecturaError;
   const hechos = new Map((ya ?? []).map((r) => [r.correo_id, r]));
 
@@ -196,7 +302,6 @@ export async function importarCorreos(_cliente?: SupabaseClient<Database>) {
         remitente: h("from"),
       });
 
-      // Si correoATramite dejó descripcion_entrada vacía o cortó todo el texto, usamos el cuerpoExtraido íntegro
       const descripcionFinal =
         parseado.descripcion_entrada && parseado.descripcion_entrada.trim().length > 10
           ? parseado.descripcion_entrada.trim()
@@ -212,7 +317,7 @@ export async function importarCorreos(_cliente?: SupabaseClient<Database>) {
             ...parseado,
             descripcion_entrada: descripcionFinal,
             correo_id: id,
-            ...(config?.user_id ? { user_id: config.user_id } : {}),
+            ...(uidEfectivo ? { user_id: uidEfectivo } : {}),
           })
           .select("id")
           .single();
@@ -223,7 +328,6 @@ export async function importarCorreos(_cliente?: SupabaseClient<Database>) {
         tramiteId = data.id;
         creados++;
       } else {
-        // Si el trámite ya existía pero tenía la descripción vacía o muy corta, la actualizamos con el cuerpo real
         const descActual = (existente?.descripcion_entrada ?? "").trim();
         if (descActual.length < 15 && descripcionFinal.length > descActual.length) {
           await db
@@ -255,7 +359,7 @@ export async function importarCorreos(_cliente?: SupabaseClient<Database>) {
             parte.body?.data ??
             ((await gmail(
               `/users/me/messages/${id}/attachments/${encodeURIComponent(parte.body?.attachmentId ?? "")}`,
-              accessToken
+              accessToken,
             )) as { data: string }).data;
           const bytes = decodificarAdjunto(contenido);
           const ruta = rutaDocumento(tramiteId, `correo-${id}-${parte.clave.replace(/[^\w.-]/g, "_")}`, parte.filename);
@@ -265,7 +369,6 @@ export async function importarCorreos(_cliente?: SupabaseClient<Database>) {
             .from(DOCUMENTOS_BUCKET)
             .upload(ruta, bytes, { contentType: mime, upsert: true });
 
-          // Si por cualquier motivo el bucket no existía aún, lo crea en el acto y reintenta la subida
           if (uploadError && /bucket not found/i.test(uploadError.message)) {
             await db.storage.createBucket(DOCUMENTOS_BUCKET, { public: true });
             const retry = await db.storage
@@ -286,7 +389,7 @@ export async function importarCorreos(_cliente?: SupabaseClient<Database>) {
             tamano: bytes.length,
             categoria: "Correo",
             correo_parte_id: parte.clave,
-            ...(config?.user_id ? { user_id: config.user_id } : {}),
+            ...(uidEfectivo ? { user_id: uidEfectivo } : {}),
           });
           if (error && !/duplicate|unique/i.test(error.message)) throw error;
           adjuntos++;
